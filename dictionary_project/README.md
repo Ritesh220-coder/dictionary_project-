@@ -17,7 +17,7 @@ An interactive, single-file Streamlit dictionary application that combines three
 - **Word, Phrase & Sentence Lookup**: Supports single words, multi-word dictionary entries (`"ice cream"`), and concurrent word-by-word breakdowns for full sentences/idioms.
 - **Pronunciation Audio**: Downloads MP3 audio server-side for reliable playback (`st.audio`) alongside a browser Web Speech API button (`🔊 Pronounce`) that works for any word, phrase, or sentence.
 - **Visual Meaning Gallery**: Toggleable image gallery (`Show images`) backed by Wikipedia `pageimages`.
-- **AI Smart Explanation**: Toggleable (`AI Insights`) structured insights from Groq (`llama-3.3-70b-versatile`), Gemini (`gemini-2.5-flash`), or OpenAI (`gpt-4o-mini`) with graceful handling when no key is set or requests fail.
+- **AI Smart Explanation**: Toggleable (`AI Insights`) structured insights from Groq (`openai/gpt-oss-20b` with automatic account model discovery), Gemini (`gemini-2.5-flash`), or OpenAI (`gpt-4o-mini`) with graceful handling when no key is set or requests fail.
 - **Interactive Navigation**: Sample pills, clickable synonym/antonym pills, and recent search history.
 
 ---

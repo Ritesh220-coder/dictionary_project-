@@ -21,7 +21,15 @@ WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_PREFERRED_MODELS = (
+    "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+)
 OPENAI_MODEL = "gpt-4o-mini"
 MEDIA_HEADERS = {"User-Agent": "DictionaryAPIApp/1.0 (https://localhost)"}
 SAMPLE_QUERIES = ["python", "ice cream", "serendipity", "break a leg"]
@@ -900,6 +908,44 @@ def _call_openai_compatible_api(
     return parsed
 
 
+def _discover_groq_model(api_key: str, exclude_model: str = "") -> str | None:
+    """Query Groq's /models endpoint to pick an active text chat model for this account."""
+    resp = requests.get(
+        GROQ_MODELS_URL,
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    ids = [
+        m.get("id")
+        for m in (resp.json().get("data") or [])
+        if m.get("id") and m.get("id") != exclude_model
+    ]
+    for candidate in GROQ_PREFERRED_MODELS:
+        if candidate in ids:
+            return candidate
+    for model_id in ids:
+        low = model_id.lower()
+        if any(skip in low for skip in ("whisper", "orpheus", "guard", "tts", "stt")):
+            continue
+        return model_id
+    return None
+
+
+def _call_groq_api(query: str, api_key: str) -> dict | None:
+    """Call Groq Chat Completions API, falling back to an available model if 404."""
+    model = _get_secret_or_env("GROQ_MODEL") or GROQ_MODEL
+    try:
+        return _call_openai_compatible_api(query, api_key, GROQ_API_URL, model, "Groq")
+    except requests.exceptions.HTTPError as exc:
+        if exc.response is None or exc.response.status_code != 404:
+            raise
+        fallback_model = _discover_groq_model(api_key, exclude_model=model)
+        if not fallback_model:
+            raise
+        return _call_openai_compatible_api(query, api_key, GROQ_API_URL, fallback_model, "Groq")
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_ai_explanation(query: str) -> tuple[str, dict | str]:
     """Fetch a cached contextual AI explanation via Groq, Gemini, or OpenAI REST APIs."""
@@ -918,9 +964,7 @@ def fetch_ai_explanation(query: str) -> tuple[str, dict | str]:
 
     providers = []
     if groq_key:
-        providers.append(
-            ("Groq", lambda: _call_openai_compatible_api(cleaned, groq_key, GROQ_API_URL, GROQ_MODEL, "Groq"))
-        )
+        providers.append(("Groq", lambda: _call_groq_api(cleaned, groq_key)))
     if gemini_key:
         providers.append(("Gemini", lambda: _call_gemini_api(cleaned, gemini_key)))
     if openai_key:
@@ -947,12 +991,20 @@ def fetch_ai_explanation(query: str) -> tuple[str, dict | str]:
             last_error = f"Could not reach {provider_name} API. Check your internet connection."
         except requests.exceptions.HTTPError as exc:
             status_code = exc.response.status_code if exc.response is not None else None
+            detail = ""
+            if exc.response is not None:
+                try:
+                    err_obj = exc.response.json().get("error") or {}
+                    detail = str(err_obj.get("message") or "").strip()
+                except (ValueError, AttributeError):
+                    detail = ""
             if status_code in (401, 403):
                 last_error = f"{provider_name} API key was rejected (HTTP {status_code}). Check your key."
             elif status_code == 429:
                 last_error = f"{provider_name} rate limit reached (HTTP 429). Try again shortly."
             else:
-                last_error = f"{provider_name} API error (HTTP {status_code or 'unknown'})."
+                suffix = f": {detail}" if detail else "."
+                last_error = f"{provider_name} API error (HTTP {status_code or 'unknown'}){suffix}"
         except requests.exceptions.RequestException as exc:
             last_error = f"{provider_name} request failed: {exc}"
         except (ValueError, KeyError, IndexError, TypeError):
