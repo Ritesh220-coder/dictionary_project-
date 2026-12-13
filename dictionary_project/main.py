@@ -11,6 +11,7 @@ import streamlit as st
 try:
     from dotenv import load_dotenv
 
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     load_dotenv()
 except ImportError:
     pass
@@ -19,6 +20,9 @@ API_URL = "https://api.dictionaryapi.dev/api/v2/entries/en/"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODEL = "llama-3.3-70b-versatile"
+OPENAI_MODEL = "gpt-4o-mini"
 MEDIA_HEADERS = {"User-Agent": "DictionaryAPIApp/1.0 (https://localhost)"}
 SAMPLE_QUERIES = ["python", "ice cream", "serendipity", "break a leg"]
 MAX_PHRASE_WORDS = 12
@@ -852,8 +856,14 @@ def _call_gemini_api(query: str, api_key: str) -> dict | None:
     return parsed
 
 
-def _call_openai_api(query: str, api_key: str) -> dict | None:
-    """Request structured JSON explanation from the OpenAI Chat Completions REST API."""
+def _call_openai_compatible_api(
+    query: str,
+    api_key: str,
+    endpoint_url: str,
+    model: str,
+    provider_name: str,
+) -> dict | None:
+    """Request structured JSON explanation from an OpenAI-compatible Chat Completions REST API."""
     system_msg = (
         "You are a clear English dictionary assistant. Respond ONLY with valid JSON containing keys: "
         '"contextual_meaning", "simplified_definition", "examples" (array of 2 concise sentences), '
@@ -864,7 +874,7 @@ def _call_openai_api(query: str, api_key: str) -> dict | None:
         "and idiomatic meaning, a simple learner-friendly definition, 2 fresh usage examples, and a tone/grammar note."
     )
     payload = {
-        "model": "gpt-4o-mini",
+        "model": model,
         "temperature": 0.3,
         "response_format": {"type": "json_object"},
         "messages": [
@@ -873,7 +883,7 @@ def _call_openai_api(query: str, api_key: str) -> dict | None:
         ],
     }
     resp = requests.post(
-        OPENAI_API_URL,
+        endpoint_url,
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -886,30 +896,42 @@ def _call_openai_api(query: str, api_key: str) -> dict | None:
     text = body["choices"][0]["message"]["content"]
     parsed = _parse_ai_json(text)
     if parsed:
-        parsed["provider"] = "OpenAI"
+        parsed["provider"] = provider_name
     return parsed
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_ai_explanation(query: str) -> tuple[str, dict | str]:
-    """Fetch a cached contextual AI explanation via Gemini or OpenAI REST APIs."""
+    """Fetch a cached contextual AI explanation via Groq, Gemini, or OpenAI REST APIs."""
     cleaned = " ".join(query.strip().split())
     if not cleaned:
         return "error", "No query provided."
 
+    groq_key = _get_secret_or_env("GROQ_API_KEY")
     gemini_key = _get_secret_or_env("GEMINI_API_KEY")
     openai_key = _get_secret_or_env("OPENAI_API_KEY")
 
+    # Auto-detect Groq key if placed in OPENAI_API_KEY
+    if openai_key.startswith("gsk_") and not groq_key:
+        groq_key = openai_key
+        openai_key = ""
+
     providers = []
+    if groq_key:
+        providers.append(
+            ("Groq", lambda: _call_openai_compatible_api(cleaned, groq_key, GROQ_API_URL, GROQ_MODEL, "Groq"))
+        )
     if gemini_key:
         providers.append(("Gemini", lambda: _call_gemini_api(cleaned, gemini_key)))
     if openai_key:
-        providers.append(("OpenAI", lambda: _call_openai_api(cleaned, openai_key)))
+        providers.append(
+            ("OpenAI", lambda: _call_openai_compatible_api(cleaned, openai_key, OPENAI_API_URL, OPENAI_MODEL, "OpenAI"))
+        )
 
     if not providers:
         return (
             "missing_key",
-            "Add GEMINI_API_KEY or OPENAI_API_KEY in .env or Streamlit Secrets to unlock AI Smart Explanations.",
+            "Add GROQ_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY in .env or Streamlit Secrets to unlock AI Smart Explanations.",
         )
 
     last_error = "Unable to generate AI explanation."
