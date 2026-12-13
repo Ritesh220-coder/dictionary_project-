@@ -8,8 +8,17 @@ import sys
 import requests
 import streamlit as st
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 API_URL = "https://api.dictionaryapi.dev/api/v2/entries/en/"
 WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+OPENAI_API_URL = "https://api.openai.com/v1/chat/completions"
 MEDIA_HEADERS = {"User-Agent": "DictionaryAPIApp/1.0 (https://localhost)"}
 SAMPLE_QUERIES = ["python", "ice cream", "serendipity", "break a leg"]
 MAX_PHRASE_WORDS = 12
@@ -52,6 +61,18 @@ SUCCESS_BADGE_SVG = (
     '<svg class="status-badge" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
     '<circle cx="14" cy="14" r="14" fill="#2ee5a8"/>'
     '<path d="M8.5 14.3L12.2 18L19.5 10.5" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>'
+    "</svg>"
+)
+
+AI_BADGE_SVG = (
+    '<svg class="status-badge" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+    "<defs>"
+    '<linearGradient id="aiBadgeGrad" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">'
+    '<stop offset="0%" stop-color="#27c7ff"/><stop offset="100%" stop-color="#8b5cf6"/>'
+    "</linearGradient>"
+    "</defs>"
+    '<circle cx="14" cy="14" r="14" fill="url(#aiBadgeGrad)"/>'
+    '<path d="M14 6.5L15.7 11.7L21 13.5L15.7 15.3L14 20.5L12.3 15.3L7 13.5L12.3 11.7L14 6.5Z" fill="#ffffff"/>'
     "</svg>"
 )
 
@@ -327,6 +348,54 @@ GLOBAL_CSS = f"""
         color: #3be8b0;
         font-weight: 700;
         margin-right: 0.35rem;
+    }}
+
+    .ai-card {{
+        background: linear-gradient(180deg, rgba(31, 46, 94, 0.72) 0%, rgba(24, 34, 74, 0.68) 100%);
+        border: 1px solid rgba(124, 110, 255, 0.38);
+        color: #eef3ff;
+        margin-top: 0.65rem;
+    }}
+
+    .ai-notice-card {{
+        background: rgba(24, 38, 76, 0.52);
+        border: 1px dashed rgba(124, 148, 220, 0.35);
+        color: #b8c8e8;
+        margin-top: 0.65rem;
+    }}
+
+    .tone-tag {{
+        display: inline-block;
+        font-size: 0.72rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: #cbb8ff;
+        background: rgba(139, 92, 246, 0.18);
+        border: 1px solid rgba(155, 118, 255, 0.36);
+        border-radius: 6px;
+        padding: 0.1rem 0.5rem;
+    }}
+
+    .ai-section-label {{
+        color: #79d4ff;
+        font-size: 0.76rem;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        margin: 0.65rem 0 0.18rem 0;
+    }}
+
+    .ai-examples {{
+        margin: 0.25rem 0 0 0;
+        padding-left: 1.15rem;
+        color: #d7e3fc;
+        font-size: 0.93rem;
+        line-height: 1.55;
+    }}
+
+    .ai-examples li {{
+        margin: 0.2rem 0;
     }}
 
     .footer {{
@@ -693,6 +762,237 @@ def extract_meanings(entries: list[dict]) -> list[dict]:
     return results
 
 
+def _get_secret_or_env(key: str) -> str:
+    """Safely read an API key from environment variables or Streamlit secrets."""
+    env_val = (os.getenv(key) or "").strip()
+    if env_val:
+        return env_val
+    try:
+        secret_val = st.secrets.get(key)
+        return str(secret_val).strip() if secret_val else ""
+    except Exception:
+        return ""
+
+
+def _parse_ai_json(raw_text: str) -> dict | None:
+    """Extract and validate structured explanation JSON from LLM text output."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        return None
+
+    contextual = str(data.get("contextual_meaning") or "").strip()
+    simplified = str(data.get("simplified_definition") or "").strip()
+    tone_note = str(data.get("tone_note") or "").strip()
+    raw_examples = data.get("examples") or []
+    if isinstance(raw_examples, str):
+        raw_examples = [raw_examples]
+    examples = [str(ex).strip() for ex in raw_examples if str(ex).strip()][:2]
+
+    if not contextual and not simplified:
+        return None
+
+    return {
+        "contextual_meaning": contextual or simplified,
+        "simplified_definition": simplified or contextual,
+        "examples": examples,
+        "tone_note": tone_note or "General",
+    }
+
+
+def _call_gemini_api(query: str, api_key: str) -> dict | None:
+    """Request structured JSON explanation from the Gemini REST API."""
+    prompt = (
+        f'Explain the English word, idiom, phrase, or sentence "{query}". '
+        "If it is an idiom or full sentence, explain the whole idiomatic or contextual meaning "
+        "rather than just individual words. Return JSON with keys: "
+        '"contextual_meaning" (concise accurate meaning of the whole query), '
+        '"simplified_definition" (plain-English explanation for learners), '
+        '"examples" (array of exactly 2 natural usage example sentences using or illustrating the query), '
+        'and "tone_note" (short register/grammar label such as "Idiom · Informal", "Noun · Technical", or "Sentence · Polite").'
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.3,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "contextual_meaning": {"type": "STRING"},
+                    "simplified_definition": {"type": "STRING"},
+                    "examples": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "tone_note": {"type": "STRING"},
+                },
+                "required": [
+                    "contextual_meaning",
+                    "simplified_definition",
+                    "examples",
+                    "tone_note",
+                ],
+            },
+        },
+    }
+    resp = requests.post(
+        GEMINI_API_URL,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        json=payload,
+        timeout=15,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    text = body["candidates"][0]["content"]["parts"][0]["text"]
+    parsed = _parse_ai_json(text)
+    if parsed:
+        parsed["provider"] = "Gemini"
+    return parsed
+
+
+def _call_openai_api(query: str, api_key: str) -> dict | None:
+    """Request structured JSON explanation from the OpenAI Chat Completions REST API."""
+    system_msg = (
+        "You are a clear English dictionary assistant. Respond ONLY with valid JSON containing keys: "
+        '"contextual_meaning", "simplified_definition", "examples" (array of 2 concise sentences), '
+        'and "tone_note" (short tone/grammar note).'
+    )
+    user_msg = (
+        f'Explain "{query}". If it is an idiom, phrase, or sentence, give its holistic contextual '
+        "and idiomatic meaning, a simple learner-friendly definition, 2 fresh usage examples, and a tone/grammar note."
+    )
+    payload = {
+        "model": "gpt-4o-mini",
+        "temperature": 0.3,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+    }
+    resp = requests.post(
+        OPENAI_API_URL,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        json=payload,
+        timeout=15,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    text = body["choices"][0]["message"]["content"]
+    parsed = _parse_ai_json(text)
+    if parsed:
+        parsed["provider"] = "OpenAI"
+    return parsed
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_ai_explanation(query: str) -> tuple[str, dict | str]:
+    """Fetch a cached contextual AI explanation via Gemini or OpenAI REST APIs."""
+    cleaned = " ".join(query.strip().split())
+    if not cleaned:
+        return "error", "No query provided."
+
+    gemini_key = _get_secret_or_env("GEMINI_API_KEY")
+    openai_key = _get_secret_or_env("OPENAI_API_KEY")
+
+    providers = []
+    if gemini_key:
+        providers.append(("Gemini", lambda: _call_gemini_api(cleaned, gemini_key)))
+    if openai_key:
+        providers.append(("OpenAI", lambda: _call_openai_api(cleaned, openai_key)))
+
+    if not providers:
+        return (
+            "missing_key",
+            "Add GEMINI_API_KEY or OPENAI_API_KEY in .env or Streamlit Secrets to unlock AI Smart Explanations.",
+        )
+
+    last_error = "Unable to generate AI explanation."
+    for provider_name, caller in providers:
+        try:
+            result = caller()
+            if result:
+                return "success", result
+            last_error = f"{provider_name} returned an empty or malformed JSON response."
+        except requests.exceptions.Timeout:
+            last_error = f"{provider_name} request timed out. Please try again."
+        except requests.exceptions.ConnectionError:
+            last_error = f"Could not reach {provider_name} API. Check your internet connection."
+        except requests.exceptions.HTTPError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            if status_code in (401, 403):
+                last_error = f"{provider_name} API key was rejected (HTTP {status_code}). Check your key."
+            elif status_code == 429:
+                last_error = f"{provider_name} rate limit reached (HTTP 429). Try again shortly."
+            else:
+                last_error = f"{provider_name} API error (HTTP {status_code or 'unknown'})."
+        except requests.exceptions.RequestException as exc:
+            last_error = f"{provider_name} request failed: {exc}"
+        except (ValueError, KeyError, IndexError, TypeError):
+            last_error = f"Unable to parse structured response from {provider_name}."
+
+    return "error", last_error
+
+
+def render_ai_explanation(query: str) -> None:
+    """Render the AI Smart Explanation section inside the main glass shell."""
+    if not st.session_state.get("show_ai", True):
+        return
+
+    with st.spinner("Generating AI smart explanation..."):
+        ai_status, ai_data = fetch_ai_explanation(query)
+
+    if ai_status == "missing_key":
+        st.html(
+            f'<div class="status-card ai-notice-card">{AI_BADGE_SVG}'
+            '<div class="status-body">'
+            '<div class="result-header"><p class="result-title">AI Smart Explanation</p>'
+            '<span class="phonetic-pill">API key optional</span></div>'
+            f'<p class="def-text">{html.escape(str(ai_data))}</p>'
+            "</div></div>"
+        )
+        return
+
+    if ai_status == "error":
+        st.html(
+            f'<div class="status-card ai-notice-card">{AI_BADGE_SVG}'
+            '<div class="status-body">'
+            '<div class="result-header"><p class="result-title">AI Smart Explanation unavailable</p></div>'
+            f'<p class="def-text">{html.escape(str(ai_data))}</p>'
+            "</div></div>"
+        )
+        return
+
+    examples_html = "".join(f"<li>“{html.escape(ex)}”</li>" for ex in ai_data.get("examples", []))
+    examples_block = (
+        '<p class="ai-section-label">Usage Examples</p>'
+        f'<ul class="ai-examples">{examples_html}</ul>'
+        if examples_html
+        else ""
+    )
+
+    st.html(
+        f'<div class="status-card ai-card">{AI_BADGE_SVG}'
+        '<div class="status-body">'
+        '<div class="result-header">'
+        '<p class="result-title">AI Smart Explanation</p>'
+        f'<span class="tone-tag">{html.escape(ai_data["tone_note"])}</span>'
+        f'<span class="phonetic-pill">{html.escape(ai_data.get("provider", "LLM"))}</span>'
+        "</div>"
+        '<p class="ai-section-label">Contextual / Idiomatic Meaning</p>'
+        f'<p class="def-text">{html.escape(ai_data["contextual_meaning"])}</p>'
+        '<p class="ai-section-label">Simplified Definition</p>'
+        f'<p class="def-text">{html.escape(ai_data["simplified_definition"])}</p>'
+        f"{examples_block}"
+        "</div></div>"
+    )
+
+
 def render_speech_button(text: str, label: str = "🔊 Pronounce") -> None:
     """Render a browser Web Speech API button for reliable word/phrase/sentence pronunciation."""
     js_text = json.dumps(text)
@@ -900,7 +1200,7 @@ def render_ui() -> None:
             st.session_state["active_query"] = " ".join(word_value.strip().split())
             st.session_state["has_searched"] = True
 
-        col_pills, col_toggle = st.columns([4.2, 1.8], vertical_alignment="center")
+        col_pills, col_img_toggle, col_ai_toggle = st.columns([3.6, 1.3, 1.3], vertical_alignment="center")
         with col_pills:
             st.pills(
                 "Sample searches",
@@ -910,8 +1210,10 @@ def render_ui() -> None:
                 args=("sample_pills",),
                 label_visibility="collapsed",
             )
-        with col_toggle:
+        with col_img_toggle:
             st.toggle("Show images", value=True, key="show_images")
+        with col_ai_toggle:
+            st.toggle("AI Insights", value=True, key="show_ai")
 
         if st.session_state["has_searched"]:
             query = st.session_state["active_query"]
@@ -936,6 +1238,7 @@ def render_ui() -> None:
                         '<p class="error-sub">Please check spelling.</p>'
                         "</div></div>"
                     )
+                    render_ai_explanation(query)
                 elif kind == "error":
                     st.html(
                         f'<div class="status-card error-card">{ERROR_BADGE_SVG}'
@@ -985,6 +1288,7 @@ def render_ui() -> None:
 
                     render_audio_controls(searched_word, audio_urls)
                     render_visual_gallery(searched_word, tokenize_phrase(query))
+                    render_ai_explanation(query)
                     render_word_tabs(meanings, key_prefix="single")
 
                 else:
@@ -1028,6 +1332,7 @@ def render_ui() -> None:
 
                     render_speech_button(query, label="🔊 Pronounce Phrase / Sentence")
                     render_visual_gallery(query, [m["token"] for m in matched])
+                    render_ai_explanation(query)
 
                     word_tabs = st.tabs([m["entries"][0].get("word", m["token"]) for m in matched])
                     for w_idx, item in enumerate(matched):
@@ -1055,7 +1360,7 @@ def render_ui() -> None:
     st.html(
         '<div class="footer">'
         '<div class="footer-line-left"></div>'
-        '<div><span class="footer-brand">&lt;/&gt;</span> Powered by <span class="footer-brand">Dictionary API</span></div>'
+        '<div><span class="footer-brand">&lt;/&gt;</span> Powered by <span class="footer-brand">Dictionary API</span> · Wikipedia · AI</div>'
         '<div class="footer-line-right"></div>'
         "</div>"
     )
