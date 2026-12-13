@@ -775,15 +775,30 @@ def extract_meanings(entries: list[dict]) -> list[dict]:
 
 
 def _get_secret_or_env(key: str) -> str:
-    """Safely read an API key from environment variables or Streamlit secrets."""
-    env_val = (os.getenv(key) or "").strip()
-    if env_val:
-        return env_val
+    """Safely read an API key from environment variables or Streamlit secrets (top-level or nested)."""
+    for candidate in (key, key.lower()):
+        env_val = (os.getenv(candidate) or "").strip()
+        if env_val:
+            return env_val
+
     try:
-        secret_val = st.secrets.get(key)
-        return str(secret_val).strip() if secret_val else ""
+        secrets_obj = st.secrets
+        for candidate in (key, key.lower()):
+            if candidate in secrets_obj:
+                val = secrets_obj[candidate]
+                if val:
+                    return str(val).strip()
+        # Also search one level deep (e.g. [api] or [general] section in Streamlit Cloud secrets)
+        for section_key in secrets_obj:
+            section = secrets_obj[section_key]
+            if hasattr(section, "get"):
+                for candidate in (key, key.lower()):
+                    val = section.get(candidate)
+                    if val:
+                        return str(val).strip()
     except Exception:
         return ""
+    return ""
 
 
 def _parse_ai_json(raw_text: str) -> dict | None:
@@ -947,7 +962,7 @@ def _call_groq_api(query: str, api_key: str) -> dict | None:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_ai_explanation(query: str) -> tuple[str, dict | str]:
+def fetch_ai_explanation(query: str, custom_key: str = "") -> tuple[str, dict | str]:
     """Fetch a cached contextual AI explanation via Groq, Gemini, or OpenAI REST APIs."""
     cleaned = " ".join(query.strip().split())
     if not cleaned:
@@ -956,6 +971,15 @@ def fetch_ai_explanation(query: str) -> tuple[str, dict | str]:
     groq_key = _get_secret_or_env("GROQ_API_KEY")
     gemini_key = _get_secret_or_env("GEMINI_API_KEY")
     openai_key = _get_secret_or_env("OPENAI_API_KEY")
+
+    custom = custom_key.strip()
+    if custom:
+        if custom.startswith("gsk_"):
+            groq_key = custom
+        elif custom.startswith("AIza"):
+            gemini_key = custom
+        else:
+            openai_key = custom
 
     # Auto-detect Groq key if placed in OPENAI_API_KEY
     if openai_key.startswith("gsk_") and not groq_key:
@@ -1018,8 +1042,9 @@ def render_ai_explanation(query: str) -> None:
     if not st.session_state.get("show_ai", True):
         return
 
+    custom_key = st.session_state.get("custom_ai_key", "")
     with st.spinner("Generating AI smart explanation..."):
-        ai_status, ai_data = fetch_ai_explanation(query)
+        ai_status, ai_data = fetch_ai_explanation(query, custom_key)
 
     if ai_status == "missing_key":
         st.html(
@@ -1030,6 +1055,14 @@ def render_ai_explanation(query: str) -> None:
             f'<p class="def-text">{html.escape(str(ai_data))}</p>'
             "</div></div>"
         )
+        with st.expander("🔑 Paste Groq / Gemini / OpenAI API Key (for this session)", expanded=False):
+            st.text_input(
+                "API Key",
+                key="custom_ai_key",
+                type="password",
+                placeholder="gsk_... or AIza... or sk-...",
+                help="Stored only in your current browser session. For permanent deployment on Streamlit Cloud, add GROQ_API_KEY in App settings -> Secrets.",
+            )
         return
 
     if ai_status == "error":
@@ -1071,8 +1104,7 @@ def render_speech_button(text: str, label: str = "🔊 Pronounce") -> None:
     """Render a browser Web Speech API button for reliable word/phrase/sentence pronunciation."""
     js_text = json.dumps(text)
     safe_label = html.escape(label)
-    st.iframe(
-        f"""
+    speech_html = f"""
         <!DOCTYPE html>
         <html>
         <head>
@@ -1134,9 +1166,13 @@ def render_speech_button(text: str, label: str = "🔊 Pronounce") -> None:
             </script>
         </body>
         </html>
-        """,
-        height=44,
-    )
+        """
+    if hasattr(st, "iframe"):
+        st.iframe(speech_html, height=44)
+    else:
+        import streamlit.components.v1 as components
+
+        components.html(speech_html, height=44)
 
 
 def render_audio_controls(spoken_text: str, audio_urls: list[tuple[str, str]]) -> None:
@@ -1225,6 +1261,8 @@ def init_state() -> None:
         st.session_state["has_searched"] = False
     if "history" not in st.session_state:
         st.session_state["history"] = []
+    if "custom_ai_key" not in st.session_state:
+        st.session_state["custom_ai_key"] = ""
 
 
 def render_ui() -> None:
